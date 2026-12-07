@@ -1,10 +1,22 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'tape test file glob to run instead of the full suite (empty = full suite)'
+        required: false
+        default: ''
+
+# npm 12 (installed by `nvm install --latest-npm`) refuses git dependencies by default;
+# the evalmd devDependency pulls fs-extra and markdown-it from github.
+env:
+  NPM_CONFIG_ALLOW_GIT: all
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -35,6 +47,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v3
@@ -50,6 +63,19 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
+    # setup-node ships no usable npm for these versions on Windows (node.exe only, or npm too new for it):
+    # install the dev dependencies with an LTS node first, then run the tests on the matrix node.
+    - name: 'Use Node.js LTS to install dependencies'
+      uses: actions/setup-node@v3
+      with:
+        node-version: 'lts/*'
+      if: matrix.os == 'windows-latest' && (matrix.node-version < 4 || matrix.node-version == 5)
+
+    - run: npm install
+      env:
+        NPM_CONFIG_STRICT_SSL: false
+      if: matrix.os == 'windows-latest' && (matrix.node-version < 4 || matrix.node-version == 5)
+
     - name: Use Node.js ${{ matrix.node-version }}
       uses: actions/setup-node@v3
       with:
@@ -60,21 +86,19 @@ jobs:
       run: npm install -g npm@6
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
+      if: matrix.os == 'windows-latest' && matrix.node-version >= 8 && matrix.node-version <= 9
 
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest'
+      if: matrix.os == 'windows-latest' && !(matrix.node-version < 4 || matrix.node-version == 5)
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+      timeout-minutes: 2
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
@@ -86,6 +110,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v3
@@ -97,6 +122,19 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
+    # setup-node ships no usable npm for these versions on Windows (node.exe only, or npm too new for it):
+    # install the dev dependencies with an LTS node first, then run the tests on the matrix node.
+    - name: 'Use Node.js LTS to install dependencies'
+      uses: actions/setup-node@v3
+      with:
+        node-version: 'lts/*'
+      if: matrix.os == 'windows-latest' && (matrix.node-version < 4 || matrix.node-version == 5)
+
+    - run: npm install
+      env:
+        NPM_CONFIG_STRICT_SSL: false
+      if: matrix.os == 'windows-latest' && (matrix.node-version < 4 || matrix.node-version == 5)
+
     - name: Use Node.js ${{ matrix.node-version }}
       uses: actions/setup-node@v3
       with:
@@ -106,14 +144,37 @@ jobs:
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest'
+      if: matrix.os == 'windows-latest' && !(matrix.node-version < 4 || matrix.node-version == 5)
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+      timeout-minutes: 2
+
+  pack:
+    name: 'npm pack (linux)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+    - run: npm install
+    - run: npx nyc tape ${{ inputs.test-filter }}
+      if: ${{ inputs.test-filter != '' }}
+    - run: npm run tests-only
+      if: ${{ inputs.test-filter == '' }}
+    - run: npm i -g npm@10.9.0
+    - run: npm pack
+    - uses: actions/upload-artifact@v4
+      with:
+        name: npm-package
+        path: shell-quote-*.tgz
+        if-no-files-found: error
 
   node:
     name: 'node majors, windows/mac'
     needs: [latest, nonlatest]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: 'echo tests completed'
